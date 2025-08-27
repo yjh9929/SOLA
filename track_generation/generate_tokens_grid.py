@@ -9,6 +9,7 @@
     - Per-video checkpoint & resumable progress
     - Missing-file rescan to avoid gaps
     - Detailed logging + shape sanity checks
+    - NEW: --skip_if_tokens_exist (skip whole video if any token .npy exists)
 
     Usage (example):
       nohup env PYTHONPATH=/root/SOLA:/root/SOLA/track_generation/sam2_repo:$PYTHONPATH \
@@ -21,6 +22,7 @@
         --sam2_ckpt sam2_repo/checkpoints/sam2.1_hiera_large.pt \
         --save_eta_every 5 \
         --retry_on_oom \
+        --skip_if_tokens_exist \
         > /root/SOLA/track_generation/logs/generate_tokens_grid_$(date +%Y-%m-%d_%H-%M).log 2>&1 &
 
     Tips:
@@ -41,8 +43,8 @@ import torch
 import numpy as np
 
 # Local imports (project)
-#from track_generation import utils
-#from track_generation import seg_utils
+# from track_generation import utils
+# from track_generation import seg_utils
 
 import utils
 import seg_utils
@@ -88,6 +90,10 @@ def build_argparser():
     # Safety / debugging
     p.add_argument("--sanity_dump_first", action="store_true",
                    help="After first save, dump meta about token shapes for sanity")
+
+    # NEW: Early skip if any token file already exists for a video
+    p.add_argument("--skip_if_tokens_exist", action="store_true",
+                   help="Skip a video entirely if any token .npy already exists for that video")
 
     return p
 
@@ -334,6 +340,41 @@ def main():
         # Output dirs
         masklets_dir = os.path.join(sam2_output_dir, "sam2_masklets", video_id)
         tokens_dir   = os.path.join(sam2_output_dir, "sam2_object_tokens", video_id)
+
+        # >>> NEW: early skip if any tokens already exist for this video
+        if args.skip_if_tokens_exist and os.path.isdir(tokens_dir):
+            existing_npys_quick = [fn for fn in list_sorted(tokens_dir) if fn.endswith(".npy")]
+            if len(existing_npys_quick) > 0:
+                log(f"[SKIP] {video_id}: found {len(existing_npys_quick)} token files in {tokens_dir}; skipping video.")
+                # Record minimal runtime info for traceability
+                try_tracked_ids = sorted(
+                    int(os.path.splitext(fn)[0]) for fn in existing_npys_quick if fn[:-4].isdigit()
+                )
+                runtime_info[video_id] = {
+                    'time': 0.0,
+                    'n_frames': None,
+                    'n_tracked': len(existing_npys_quick),
+                    'n_filtered': None,
+                    'n_not_used': None,
+                    'n_total': None,
+                    'batch_size': args.batch_size,
+                    'not_used_prompt_ids': [],
+                    'tracked_prompt_ids': try_tracked_ids,
+                    'filtered_prompt_ids': [],
+                    'not_tracked_prompt_ids': [],
+                    'skipped': True,
+                    'skip_reason': 'tokens_exist'
+                }
+                # Persist runtime_info incrementally
+                ri_path = os.path.join(sam2_output_dir, f"runtime_info_{args.bin_size}.json")
+                try:
+                    with open(ri_path, "w") as f:
+                        json.dump(runtime_info, f, indent=4)
+                except Exception as e:
+                    log(f"[WARN] failed to write {ri_path}: {e}")
+                continue
+        # <<< END NEW
+
         safe_makedirs(masklets_dir)
         safe_makedirs(tokens_dir)
 

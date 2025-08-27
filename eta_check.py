@@ -2,7 +2,7 @@
 import os, re, sys, datetime as dt
 
 # 로그 파일 경로 직접 지정
-LOG = "/root/SOLA/track_generation/logs/generate_tokens_grid_2025-08-25_16-16.log"
+LOG = "/root/SOLA/track_generation/logs/generate_tokens_grid_2025-08-27_07-59.log"
 SHIFT_HOURS = 9   # 서버시간보다 현지시간이 +9시간 빠른 경우
 
 ts_pat   = re.compile(r"\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]")
@@ -50,7 +50,7 @@ def fmt(td_min):
     return (f"{d}d " if d else "") + (f"{h}h " if h else "") + f"{m}m"
 
 print(f"Progress: {done}/{total} ({done/total*100:.2f}%)")
-print(f"Elapsed:  {elapsed_min:.1f} min  |  Speed: {rate_vpm:.2f} videos/min")
+print(f"Elapsed:  {2361.4 + elapsed_min:.1f} min  |  Speed: {rate_vpm:.2f} videos/min")
 print(f"Remain:   {remaining} videos   |  ETA in ~{fmt(eta_min)}")
 print(f"Finish (server): {eta_server.strftime('%Y-%m-%d %H:%M:%S')}")
 print(f"Finish (local +{SHIFT_HOURS:.1f}h): {eta_local.strftime('%Y-%m-%d %H:%M:%S')}")
