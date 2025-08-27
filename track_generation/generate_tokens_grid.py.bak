@@ -1,0 +1,506 @@
+"""
+    CODE FOR GENERATING TOKENS & MASKLETS USING SAM2 (robust for SAM2 v2.1)
+"""
+import os
+import json
+import time
+import argparse
+from tqdm import tqdm
+
+import torch
+import numpy as np
+
+from track_generation import utils
+from track_generation import seg_utils
+from sam2.build_sam import build_sam2_video_predictor
+
+
+# =========================
+# CONFIGURATIONS / ARGPARSE
+# =========================
+parser = argparse.ArgumentParser()
+# DATASET
+parser.add_argument("--dataset", type=str, default="mevis")
+parser.add_argument("--data_type", type=str, default="train")
+# TOKEN GENERATION
+parser.add_argument("--bin_size", type=int, default=4)
+parser.add_argument("--batch_size", type=int, default=4)
+parser.add_argument("--miou_thresh", type=float, default=0.7)
+parser.add_argument("--n_max_tracks", type=int, default=64,
+                    help="Maximum number of tracks that can be generated in a video")
+# MODELS
+parser.add_argument("--sam2_cfg", type=str, default="configs/sam2.1/sam2.1_hiera_l.yaml")
+parser.add_argument("--sam2_ckpt", type=str, default="sam2_repo/checkpoints/sam2.1_hiera_large.pt")
+# ETC
+parser.add_argument("--save_prec_rec_iou", action="store_true")
+parser.add_argument("--pid", type=int, default=0, help="Index of the current processing shard")
+parser.add_argument("--n_pid", type=int, default=1, help="Total number of shards")
+args = parser.parse_args()
+
+# =========================
+# DATASET & PATHS
+# =========================
+data_type_dict = {
+    "mevis": ["train", "valid", "valid_u"],
+    "ref-ytbvos": ["train", "valid", "test"],
+    "ref-davis": ["train", "valid"],
+}
+assert args.data_type in data_type_dict[args.dataset], \
+    f"DATA TYPE MUST BE IN {data_type_dict[args.dataset]}"
+
+data_dir_dict = {
+    "mevis": "datasets/mevis",
+    "ref-ytbvos": "datasets/ref-ytbvos",
+    "ref-davis": "datasets/ref-davis",
+}
+data_dir = os.path.join(data_dir_dict[args.dataset], args.data_type)
+
+# prompt masks & outputs
+prompt_masks_dir = os.path.join("sam2_prompts/grid_prompts", args.dataset, args.data_type)
+sam2_output_dir = os.path.join("sam2_tracks/grid_tracks", args.dataset, args.data_type)
+os.makedirs(os.path.join(sam2_output_dir, "sam2_masklets"), exist_ok=True)
+os.makedirs(os.path.join(sam2_output_dir, "sam2_object_tokens"), exist_ok=True)
+
+# =========================
+# META / GT
+# =========================
+if args.dataset in ["mevis"]:
+    with open(os.path.join(data_dir, "meta_expressions.json"), "r") as f:
+        meta = json.load(f)
+elif args.dataset in ["ref-ytbvos", "ref-davis"]:
+    with open(os.path.join(
+        data_dir_dict[args.dataset], "meta_expressions", args.data_type, "meta_expressions.json"
+    ), "r") as f:
+        meta = json.load(f)
+else:
+    raise ValueError("DATASET MUST BE EITHER mevis OR ref-ytbvos OR ref-davis")
+
+# GT MASKLETS (optional metrics)
+if args.save_prec_rec_iou:
+    if args.dataset == "mevis":
+        assert args.data_type in ["valid_u", "train"], "DATA TYPE MUST BE valid_u OR train"
+        with open(os.path.join(data_dir, "mask_dict.json"), "r") as f:
+            mask_dict = json.load(f)
+        print(f"N ANNO: {len(mask_dict)}")
+    elif args.dataset in ["ref-ytbvos", "ref-davis"]:
+        assert args.data_type == "train", "DATA TYPE MUST BE train"
+
+# =========================
+# DEVICE
+# =========================
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"using device: {device}")
+
+if device.type == "cuda":
+    torch.autocast("cuda", dtype=torch.bfloat16).__enter__()
+    if torch.cuda.get_device_properties(0).major >= 8:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+# =========================
+# SAM2 VIDEO PREDICTOR
+# =========================
+# 반드시 obj_ptr 내보내기 및 출력 저장 설정을 켬
+video_predictor = build_sam2_video_predictor(
+    args.sam2_cfg,
+    args.sam2_ckpt,
+    device=device,
+    hydra_overrides_extra=[
+        "++video_predictor.save_results=true",
+        "++video_predictor.cache_outputs=true",
+        "++inference.save_output_dict=true",
+    ],
+)
+
+# =========================
+# HELPER: TOKENS EXTRACTOR (SAM2 v2.1 안전)
+# =========================
+def extract_tokens_from_state(inference_state, prompt_ids, n_frames, device, default_dim=256):
+    """
+    SAM2 v2.1의 per-object 컨테이너에서 토큰을 안전하게 회수.
+    반환: dict(pid)-> np.ndarray [T, D]
+    """
+    # pid -> obj_idx 매핑
+    obj_id_to_idx = inference_state.get("obj_id_to_idx", {})
+    out_per_obj   = inference_state.get("output_dict_per_obj", {})
+
+    # 초기 컨테이너
+    tokens = {pid: [None] * n_frames for pid in prompt_ids}
+    token_dim_guess = {pid: None for pid in prompt_ids}
+
+    # 각 pid마다 해당 obj_idx의 cond/non_cond 프레임 출력에서 obj_ptr(토큰) 회수
+    for pid in prompt_ids:
+        if pid not in obj_id_to_idx:
+            continue
+        obj_idx = obj_id_to_idx[pid]
+        per_obj = out_per_obj.get(obj_idx, {})
+
+        # 두 컨테이너를 순서대로 탐색 (먼저 채워지면 그대로 사용)
+        for key in ["cond_frame_outputs", "non_cond_frame_outputs"]:
+            frame_dict = per_obj.get(key, None)
+            if not isinstance(frame_dict, dict) or len(frame_dict) == 0:
+                continue
+
+            for frame_idx, out_dict in frame_dict.items():
+                if not isinstance(out_dict, dict):
+                    continue
+
+                # 토큰 키 후보
+                token_arr = None
+                for k in ["obj_ptr", "obj_ptrs", "tokens", "track_tokens"]:
+                    if k in out_dict:
+                        token_arr = out_dict[k]
+                        break
+                if token_arr is None:
+                    continue
+
+                # obj_ptrs(리스트/배열)인 경우 vs 단일 텐서인 경우 모두 처리
+                token_tensor = None
+                if isinstance(token_arr, (list, tuple)):
+                    # 리스트면 단일 객체일 때 [tensor], 다객체면 [t0, t1, ...]가 올 수 있으나
+                    # 여기선 per-object 컨테이너라 보통 길이 1일 가능성이 큼
+                    if len(token_arr) > 0 and token_arr[0] is not None:
+                        token_tensor = token_arr[0]
+                else:
+                    token_tensor = token_arr
+
+                if token_tensor is None:
+                    continue
+
+                # 텐서 모양 정규화: 1D 벡터로 통일
+                if isinstance(token_tensor, torch.Tensor):
+                    t = token_tensor.detach()
+                    if t.ndim == 0:          # 스칼라 -> (1,)
+                        t = t.unsqueeze(0)
+                    elif t.ndim > 1:         # (1, D) 또는 (D, 1) 등 -> (D,)
+                        t = t.reshape(-1)
+                else:
+                    # numpy나 다른 타입일 경우 텐서로 변환
+                    t = torch.as_tensor(token_tensor)
+                    if t.ndim == 0:
+                        t = t.unsqueeze(0)
+                    elif t.ndim > 1:
+                        t = t.reshape(-1)
+
+                tokens[pid][frame_idx] = t
+                token_dim_guess[pid] = max(token_dim_guess[pid] or 0, t.numel())
+
+            # 한 컨테이너에서라도 수집이 됐다면 다른 컨테이너는 생략
+            if any(x is not None for x in tokens[pid]):
+                break
+
+    # 부족한 프레임 채우기 + 스택
+    result = {}
+    for pid in prompt_ids:
+        dim = token_dim_guess[pid] if token_dim_guess[pid] else default_dim
+        fixed = []
+        for f in range(n_frames):
+            t = tokens[pid][f]
+            if t is None:
+                t = torch.zeros(dim, device=device)
+            else:
+                # 길이 안 맞으면 패드/트림
+                if t.numel() < dim:
+                    t = torch.cat([t, torch.zeros(dim - t.numel(), device=device)], dim=0)
+                elif t.numel() > dim:
+                    t = t[:dim]
+            fixed.append(t)
+        result[pid] = torch.stack(fixed, dim=0).cpu().numpy()  # [T, D]
+    return result
+
+
+# =========================
+# MAIN LOOP
+# =========================
+runtime_info = {}
+
+for video_idx, (video_id, _) in enumerate(meta['videos'].items()):
+    # sharding
+    if video_idx % args.n_pid != args.pid:
+        continue
+
+    start_time = time.time()
+
+    # per-video dirs
+    masklets_dir = os.path.join(sam2_output_dir, "sam2_masklets", video_id)
+    tokens_dir   = os.path.join(sam2_output_dir, "sam2_object_tokens", video_id)
+    os.makedirs(masklets_dir, exist_ok=True)
+    os.makedirs(tokens_dir, exist_ok=True)
+
+    # frames
+    frames = sorted(os.listdir(os.path.join(data_dir, "JPEGImages", video_id)))
+    n_frames = len(frames)
+
+    # load prompt masks
+    with open(os.path.join(prompt_masks_dir, f"{video_id}.json"), "r") as f:
+        prompt_mask_infos = json.load(f)
+
+    assert video_id == prompt_mask_infos['video_id'], \
+        f"VIDEO ID MISMATCH: {video_id} != {prompt_mask_infos['video_id']}"
+    assert args.bin_size % prompt_mask_infos['bin_size'] == 0, \
+        f"BIN SIZE MISMATCH: {args.bin_size} != {prompt_mask_infos['bin_size']}"
+
+    prompt_mask_infos = prompt_mask_infos['prompt_masks']
+    n_prompt_mask_infos = len(prompt_mask_infos)
+
+    # status init
+    n_not_used = 0
+    for pinfo in prompt_mask_infos:
+        pinfo['segmentation'] = seg_utils.decode_rle_mask(pinfo['segmentation'])
+        pinfo['status'] = 0  # 0 not tracked, 1 tracked, 2 filtered, 3 not used
+        if pinfo['frame_idx'] % args.bin_size != 0:
+            pinfo['status'] = 3
+            n_not_used += 1
+
+    # OPTIONAL: GT masklets ready
+    if args.save_prec_rec_iou:
+        if args.dataset == "mevis":
+            gt_masklets = seg_utils.get_masklets(video_id, meta, mask_dict)
+            gt_masklets = {gid: seg_utils.reshape_masklet(gt_masklets[gid]) for gid in gt_masklets}
+        else:  # ref-ytbvos / ref-davis
+            gt_masklets = seg_utils.get_masklets_ytbvos(
+                masklet_dir=os.path.join(data_dir, "Annotations", video_id), reshape=True
+            )
+
+    # init predictor state
+    inference_state = video_predictor.init_state(
+        video_path=os.path.join(data_dir, "JPEGImages", video_id)
+    )
+
+    n_tracked = 0
+    n_filtered = 0
+    n_iter = 0
+
+    # --------------- per video tracking ---------------
+    while True:
+        if n_tracked >= args.n_max_tracks:
+            break
+
+        # build a batch on the same frame
+        batched = {'frame_idx': None, 'prompt_infos': []}
+        # recompute counters
+        n_tracked_ = sum(1 for x in prompt_mask_infos if x['status'] == 1)
+        n_filtered_ = sum(1 for x in prompt_mask_infos if x['status'] == 2)
+        assert n_tracked_ == n_tracked, f"TRACKED MISMATCH: {n_tracked_} != {n_tracked}"
+        assert n_filtered_ == n_filtered, f"FILTERED MISMATCH: {n_filtered_} != {n_filtered}"
+
+        for pinfo in prompt_mask_infos:
+            if pinfo['status'] > 0:
+                continue
+            if batched['frame_idx'] is None:
+                batched['frame_idx'] = pinfo['frame_idx']
+                batched['prompt_infos'].append(pinfo)
+                pinfo['status'] = 1
+            else:
+                if pinfo['frame_idx'] == batched['frame_idx']:
+                    batched['prompt_infos'].append(pinfo)
+                    pinfo['status'] = 1
+                else:
+                    continue
+
+            # limit per-video tracks
+            if n_frames > 200:
+                if len(batched['prompt_infos']) >= 2 or n_tracked + len(batched['prompt_infos']) >= args.n_max_tracks:
+                    break
+            else:
+                if len(batched['prompt_infos']) >= args.batch_size or n_tracked + len(batched['prompt_infos']) >= args.n_max_tracks:
+                    break
+
+        if batched['frame_idx'] is None:
+            break
+
+        print(f"VIDEO {video_id} [{video_idx + 1:03d} / {len(meta['videos'])}] | FRAME {int(batched['frame_idx']):3d}")
+        print(f"TOTAL [{n_not_used + n_tracked + n_filtered} / {n_prompt_mask_infos}] | NOT USED [{n_not_used} / {n_prompt_mask_infos}] | TRACKED [{n_tracked} / {n_prompt_mask_infos}] | FILTERED [{n_filtered} / {n_prompt_mask_infos}]")
+        print(f"ITER {n_iter + 1:03d} | PROCESSING BATCHED PROMPT MASKS -> {[info['prompt_id'] for info in batched['prompt_infos']]}")
+
+        n_tracked += len(batched['prompt_infos'])
+        n_iter += 1
+
+        # reset predictor internal state (same video)
+        video_predictor.reset_state(inference_state)
+
+        # prepare output containers
+        pred_output_dict = {
+            'prompt_ids': [],
+            'masklets': {},   # pid -> list of per-frame logits(mask)
+            'tokens': {},     # pid -> stacked tokens (after collect)
+        }
+
+        # add seeds
+        for pinfo in batched['prompt_infos']:
+            pid = pinfo['prompt_id']
+            pred_output_dict['prompt_ids'].append(pid)
+            prompt_mask = pinfo['segmentation']
+            pred_output_dict['masklets'][pid] = [None] * n_frames
+
+            out_fidx, out_obj_ids, out_mask_logits = video_predictor.add_new_mask(
+                inference_state=inference_state,
+                frame_idx=int(batched['frame_idx']),
+                obj_id=pid,
+                mask=prompt_mask,
+            )
+            pred_output_dict['masklets'][pid][out_fidx] = (out_mask_logits > 0.0).float()
+
+        # propagate forward
+        for out_fidx, out_obj_ids, out_mask_logits in video_predictor.propagate_in_video(inference_state):
+            for pidx, pid in enumerate(pred_output_dict['prompt_ids']):
+                pred_output_dict['masklets'][pid][out_fidx] = (out_mask_logits[pidx] > 0.0).float()
+
+        # propagate backward
+        for out_fidx, out_obj_ids, out_mask_logits in video_predictor.propagate_in_video(inference_state, reverse=True):
+            for pidx, pid in enumerate(pred_output_dict['prompt_ids']):
+                pred_output_dict['masklets'][pid][out_fidx] = (out_mask_logits[pidx] > 0.0).float()
+
+        # stack masklets
+        pred_output_dict['masklets'] = {
+            pid: torch.cat(pred_output_dict['masklets'][pid], dim=0)
+            for pid in pred_output_dict['prompt_ids']
+        }
+        # ================
+        # GET TOKENS from inference_state["output_dict_per_obj"]
+        # ================
+        def _pick_token_tensor(d):
+            # SAM2 버전에 따라 키가 다를 수 있음
+            for k in ("obj_ptr", "tokens", "track_tokens", "obj_ptrs"):
+                if isinstance(d, dict) and k in d and d[k] is not None:
+                    return d[k]
+            return None
+
+        # 프롬프트 id -> 모델 내부 obj_idx
+        def _obj_idx(pid):
+            return inference_state["obj_id_to_idx"][pid]
+
+        pred_output_dict['tokens'] = {}
+        for pid in pred_output_dict['prompt_ids']:
+            obj_idx = _obj_idx(pid)
+            per_obj = inference_state["output_dict_per_obj"][obj_idx]
+
+            # 프레임 길이만큼 None으로 초기화
+            tokens_per_frame = [None] * n_frames
+
+            # cond / non_cond 둘 다 훑어서 채우기 (이미 채워진 프레임은 덮어쓰지 않음)
+            for bucket in ("cond_frame_outputs", "non_cond_frame_outputs"):
+                frame_outs = per_obj.get(bucket, {})
+                # dict: {frame_idx: dict(...)}
+                for fidx, out_dict in frame_outs.items():
+                    tok = _pick_token_tensor(out_dict)
+                    if tok is not None and tokens_per_frame[fidx] is None:
+                        tokens_per_frame[fidx] = tok
+
+            # 비어있는 프레임을 zeros로 채우되, 길이를 자동 추정
+            # 첫 번째 유효 토큰의 shape을 사용, 없으면 기본 256으로
+            token_dim = None
+            for t in tokens_per_frame:
+                if t is not None:
+                    token_dim = int(t.numel()) if hasattr(t, "numel") else int(np.prod(t.shape))
+                    break
+            if token_dim is None:
+                token_dim = 256  # 합리적 기본값 (SAM2 Hiera 계열 default)
+
+            zero_t = torch.zeros(token_dim, device=device)
+            tokens_per_frame = [ (t if t is not None else zero_t) for t in tokens_per_frame ]
+
+            # (T, D)로 스택 후 numpy
+            pred_output_dict['tokens'][pid] = torch.stack(tokens_per_frame, dim=0).detach().cpu().numpy()
+
+        # ====================
+        # RESIZE & METRICS
+        # ====================
+        pred_output_dict['masklets'] = {
+            pid: seg_utils.reshape_masklet(pred_output_dict['masklets'][pid])
+            for pid in pred_output_dict['prompt_ids']
+        }
+
+        # init meta info
+        pred_masklet_infos = {
+            pid: {
+                "anno_id": pid,
+                "rle": seg_utils.encode_rle_masklet_torch(pred_output_dict['masklets'][pid]),
+                "prompt_type": "SAM2 AMG MASK",
+            }
+            for pid in pred_output_dict['prompt_ids']
+        }
+
+        if args.save_prec_rec_iou:
+            for pid in pred_output_dict['prompt_ids']:
+                pred_masklet_infos[pid]["precision"] = {}
+                pred_masklet_infos[pid]["recall"] = {}
+                pred_masklet_infos[pid]["iou"] = {}
+                for gt_anno_id, gt_masklet in gt_masklets.items():
+                    precision, recall, iou = utils.compute_mask_metrics(
+                        pred_masks=pred_output_dict['masklets'][pid],
+                        gt_masks=gt_masklet.to(device),
+                    )
+                    pred_masklet_infos[pid]["precision"][gt_anno_id] = precision.squeeze().item()
+                    pred_masklet_infos[pid]["recall"][gt_anno_id] = recall.squeeze().item()
+                    pred_masklet_infos[pid]["iou"][gt_anno_id] = iou.squeeze().item()
+
+        # ====================
+        # FILTERING & SAVE
+        # ====================
+        # IoU-based filtering of other prompts on same frame
+        for pid in pred_output_dict['prompt_ids']:
+            for pinfo in prompt_mask_infos:
+                if pinfo['status'] > 0:
+                    continue
+                pred_mask = pred_output_dict['masklets'][pid][pinfo['frame_idx']].to(device)
+                h, w = pred_mask.shape
+                prompt_mask = torch.from_numpy(pinfo['segmentation']).float().to(device)
+                prompt_mask = torch.nn.functional.interpolate(
+                    prompt_mask.unsqueeze(0).unsqueeze(0), size=(h, w), mode='nearest'
+                ).squeeze(0).squeeze(0)
+                iou = seg_utils.compute_mask_iou(pred_mask, prompt_mask)
+                if iou > args.miou_thresh:
+                    pinfo['status'] = 2
+                    pinfo['filtered_by'] = pid
+                    pinfo['filtered_iou'] = iou
+                    n_filtered += 1
+
+        # ensure dirs (again, safe)
+        os.makedirs(tokens_dir, exist_ok=True)
+        os.makedirs(masklets_dir, exist_ok=True)
+
+        # save per prompt
+        for pid in pred_output_dict['prompt_ids']:
+            with open(os.path.join(masklets_dir, f"{pid:05d}.json"), "w") as f:
+                json.dump(pred_masklet_infos[pid], f, indent=4)
+            out_path = os.path.join(tokens_dir, f"{pid:05d}.npy")
+            np.save(out_path, pred_output_dict['tokens'][pid])
+            print(f"[SAVE] tokens -> {out_path}  shape={pred_output_dict['tokens'][pid].shape}")
+
+    # --------------- per video end ---------------
+    print("=" * 100)
+    print(f"VIDEO {video_id} DONE | ELAPSED TIME: {time.time() - start_time:.2f} SEC")
+    print(f"TOTAL [{n_not_used + n_tracked + n_filtered} / {n_prompt_mask_infos}] | "
+          f"NOT USED [{n_not_used} / {n_prompt_mask_infos}] | "
+          f"TRACKED [{n_tracked} / {n_prompt_mask_infos}] | "
+          f"FILTERED [{n_filtered} / {n_prompt_mask_infos}]")
+    print("=" * 100)
+
+    not_used_prompt_ids   = [p['prompt_id'] for p in prompt_mask_infos if p['status'] == 3]
+    tracked_prompt_ids    = [p['prompt_id'] for p in prompt_mask_infos if p['status'] == 1]
+    filtered_prompt_ids   = [p['prompt_id'] for p in prompt_mask_infos if p['status'] == 2]
+    not_tracked_prompt_ids= [p['prompt_id'] for p in prompt_mask_infos if p['status'] == 0]
+    if len(tracked_prompt_ids) < args.n_max_tracks:
+        assert len(not_tracked_prompt_ids) == 0, f"NOT TRACKED PROMPT MASKS ARE FOUND: {not_tracked_prompt_ids}"
+
+    runtime_info = {
+        **runtime_info,
+        video_id: {
+            'time': time.time() - start_time,
+            'n_frames': n_frames,
+            'n_tracked': n_tracked,
+            'n_filtered': n_filtered,
+            'n_not_used': n_not_used,
+            'n_total': n_prompt_mask_infos,
+            'batch_size': args.batch_size,
+            'not_used_prompt_ids': not_used_prompt_ids,
+            'tracked_prompt_ids': tracked_prompt_ids,
+            'filtered_prompt_ids': filtered_prompt_ids,
+            'not_tracked_prompt_ids': not_tracked_prompt_ids,
+        }
+    }
+
+# write runtime
+with open(os.path.join(sam2_output_dir, f"runtime_info_{args.bin_size}.json"), "w") as f:
+    json.dump(runtime_info, f, indent=4)

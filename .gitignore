@@ -1,0 +1,15 @@
+__pycache__/
+*debug*
+
+*jpg
+*png
+
+data/
+
+*.json
+*.log
+*.npy
+
+miniconda.sh
+./miniconda.shminiconda.sh
+/root/SOLA/miniconda.sh
